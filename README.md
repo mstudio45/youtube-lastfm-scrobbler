@@ -1,2 +1,2 @@
 # youtube-lastfm-scrobbler
-Scrobble Youtube Videos with correct metadata.
+Scrobble YouTube videos with the right metadata without needing a Last.fm API key.
