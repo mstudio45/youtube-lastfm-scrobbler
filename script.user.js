@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Last.fm Scrobbler
 // @namespace    https://github.com/mstudio45
-// @version      v1.0.0
+// @version      1.0.1
 // @description  Scrobble YouTube videos with the right metadata without needing a Last.fm API key.
 // @author       mstudio45
 // @match        https://www.youtube.com/*
@@ -57,6 +57,7 @@
 
         musicbrainzInterval: 1100,
         musicbrainzQueries: 6,
+        musicbrainzMaxBackoff: 60,
     };
 
     const PATTERNS = {
@@ -84,6 +85,7 @@
         providedTo: /Provided to YouTube by .+\n\n(.+)/,
         playerResponse: /ytInitialPlayerResponse\s*=\s*(\{.+?\});(?:var|<\/script>)/s,
         embedId: /\/embed\/([\w-]{11})/,
+        retryAfter: /^retry-after:\s*(\d+)/im,
 
         csrf: /name=["']csrfmiddlewaretoken["'][^>]*value=["']([^"']+)|value=["']([^"']+)["'][^>]*name=["']csrfmiddlewaretoken/,
         username: /class="[^"]*auth-link[^"]*"[^>]*href="\/user\/([^"\/]+)"|href="\/user\/([^"\/]+)"[^>]*class="[^"]*auth-link/,
@@ -104,6 +106,7 @@
 
     let musicbrainzQueue = Promise.resolve();
     let musicbrainzReadyAt = 0;
+    let musicbrainzFailures = 0;
 
     let sending = false;
     let csrfToken = null;
@@ -344,27 +347,46 @@
     }
 
     // musicbrainz //
+    function reserveMusicBrainzSlot() {
+        const slot = Math.max(Date.now(), musicbrainzReadyAt, GM_getValue("musicbrainzReadyAt", 0));
+        musicbrainzReadyAt = slot + LIMITS.musicbrainzInterval;
+        GM_setValue("musicbrainzReadyAt", musicbrainzReadyAt);
+        return slot;
+    }
+
+    function pauseMusicBrainz(seconds) {
+        musicbrainzReadyAt = Math.max(musicbrainzReadyAt, GM_getValue("musicbrainzReadyAt", 0), Date.now() + seconds * 1000);
+        GM_setValue("musicbrainzReadyAt", musicbrainzReadyAt);
+    }
+
     function searchMusicBrainz(query) {
         if (queryCache.has(query)) return Promise.resolve(queryCache.get(query));
 
         const request = musicbrainzQueue.then(async () => {
-            await sleep(musicbrainzReadyAt - Date.now());
+            await sleep(reserveMusicBrainzSlot() - Date.now());
             log("debug", `MusicBrainz query: ${query}`);
 
             try {
-                const response = await httpRequest("GET", `${URLS.musicbrainz}?fmt=json&limit=25&query=${encodeURIComponent(query)}`, null, { "Accept": "application/json" });
-                if (response.status === 503 || response.status === 429) throw new Error(`MusicBrainz returned ${response.status}`);
+                const headers = { "Accept": "application/json", "User-Agent": `YouTubeLastfmScrobbler/${GM_info.script.version} (${GM_info.script.namespace})` };
+                const response = await httpRequest("GET", `${URLS.musicbrainz}?fmt=json&limit=25&query=${encodeURIComponent(query)}`, null, headers);
+                if (response.status === 503 || response.status === 429) {
+                    const retryAfter = Number(response.responseHeaders?.match(PATTERNS.retryAfter)?.[1]) || 0;
+                    throw Object.assign(new Error(`MusicBrainz returned ${response.status}`), { retryAfter });
+                }
 
                 const recordings = response.status === 200 ? JSON.parse(response.responseText).recordings || [] : [];
                 if (response.status !== 200) log("debug", `MusicBrainz returned ${response.status} for query: ${query}`);
 
+                musicbrainzFailures = 0;
                 queryCache.set(query, recordings);
                 return recordings;
             } catch (error) {
-                musicbrainzReadyAt = Date.now() + LIMITS.retrySeconds * 1000;
+                musicbrainzFailures++;
+                const backoff = error.retryAfter || Math.min(LIMITS.retrySeconds * 2 ** (musicbrainzFailures - 1), LIMITS.musicbrainzMaxBackoff);
+                pauseMusicBrainz(backoff);
+
+                log("debug", `MusicBrainz request failed (${error.message}), retrying in ${backoff} seconds.`);
                 throw error;
-            } finally {
-                musicbrainzReadyAt = Math.max(musicbrainzReadyAt, Date.now() + LIMITS.musicbrainzInterval);
             }
         });
 
