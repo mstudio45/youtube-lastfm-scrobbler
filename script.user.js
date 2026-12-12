@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Last.fm Scrobbler
 // @namespace    https://github.com/mstudio45
-// @version      1.0.1
+// @version      1.0.2
 // @description  Scrobble YouTube videos with the right metadata without needing a Last.fm API key.
 // @author       mstudio45
 // @match        https://www.youtube.com/*
@@ -27,6 +27,7 @@
         scrobblePercent: { label: "Scrobble after percent of track played", type: "number", default: 50 },
         musicCategoryOnly: { label: "Only parse videos in the Music category", type: "boolean", default: false },
         onlyMusic: { label: "Only scrobble music videos", type: "boolean", default: true },
+        showIndicator: { label: "Show scrobble status next to title", type: "boolean", default: true },
         logs: { label: "Show console logs", type: "boolean", default: true }
     };
 
@@ -39,7 +40,7 @@
 
     const URLS = {
         lastfm: "https://www.last.fm",
-        musicbrainz: "https://musicbrainz.org/ws/2/recording"
+        musicbrainz: "https://musicbrainz.org/ws/2"
     };
 
     const LIMITS = {
@@ -57,7 +58,9 @@
 
         musicbrainzInterval: 1100,
         musicbrainzQueries: 6,
-        musicbrainzMaxBackoff: 60,
+        musicbrainzRetrySeconds: 2,
+        musicbrainzAttempts: 4,
+        musicbrainzBrowsePages: 5,
     };
 
     const PATTERNS = {
@@ -105,8 +108,6 @@
     let lastElementKey = null;
 
     let musicbrainzQueue = Promise.resolve();
-    let musicbrainzReadyAt = 0;
-    let musicbrainzFailures = 0;
 
     let sending = false;
     let csrfToken = null;
@@ -143,7 +144,7 @@
         if (!error.loggedOut) return log("error", `${action} failed: ${error.message}`);
         if (loginWarned) return log("warning", `${action} failed: ${error.message}`);
 
-        const text = "Not logged in to Last.fm, click here to log in.";
+        const text = "You are not logged in to Last.fm. Click here to log in.";
         loginWarned = true;
 
         log("error", text);
@@ -228,7 +229,7 @@
                 log("info", `Scrobbling ${artist} - ${track}...`);
 
                 await lastfmPost("/player/scrobble", { artist, track, duration, timestamp });
-                log("success", `Scrobbled: ${artist} - ${track}`);
+                log("success", `Scrobbled ${artist} - ${track}.`);
 
                 pending = getPending().filter(entry => entry.timestamp !== timestamp);
                 GM_setValue("pending", pending);
@@ -249,7 +250,7 @@
 
         try {
             await lastfmPost("/player/now-playing", { artist, track, duration });
-            log("success", `Now playing: ${artist} - ${track}`);
+            log("success", `Set now playing to ${artist} - ${track}.`);
         } catch (error) {
             logFailure("Now Playing", error);
         }
@@ -263,7 +264,7 @@
 
         try {
             await lastfmPost("/player/now-playing", { artist, track, duration: 5 });
-            log("debug", `Cleared now playing: ${artist} - ${track}`);
+            log("debug", `Cleared now playing for ${artist} - ${track}.`);
         } catch (error) {
             logFailure("Clear Now Playing", error);
         }
@@ -290,6 +291,7 @@
             .replace(/\brmx\b/g, "remix")
             .normalize("NFKD")
             .replace(/\p{M}/gu, "")
+            .replace(/['\u2019]/g, "")
             .replace(/[^\p{L}\p{N}]+/gu, " ")
             .trim();
     }
@@ -347,51 +349,54 @@
     }
 
     // musicbrainz //
-    function reserveMusicBrainzSlot() {
-        const slot = Math.max(Date.now(), musicbrainzReadyAt, GM_getValue("musicbrainzReadyAt", 0));
-        musicbrainzReadyAt = slot + LIMITS.musicbrainzInterval;
-        GM_setValue("musicbrainzReadyAt", musicbrainzReadyAt);
-        return slot;
-    }
+    async function fetchMusicBrainz(path) {
+        const url = `${URLS.musicbrainz}/${path}&fmt=json`;
+        const headers = { "Accept": "application/json", "User-Agent": `YouTubeLastfmScrobbler/${GM_info.script.version}` };
 
-    function pauseMusicBrainz(seconds) {
-        musicbrainzReadyAt = Math.max(musicbrainzReadyAt, GM_getValue("musicbrainzReadyAt", 0), Date.now() + seconds * 1000);
-        GM_setValue("musicbrainzReadyAt", musicbrainzReadyAt);
-    }
+        for (let attempt = 1; ; attempt++) {
+            const readyAt = Math.max(Date.now(), GM_getValue("musicbrainzReadyAt", 0));
+            GM_setValue("musicbrainzReadyAt", readyAt + LIMITS.musicbrainzInterval);
 
-    function searchMusicBrainz(query) {
-        if (queryCache.has(query)) return Promise.resolve(queryCache.get(query));
-
-        const request = musicbrainzQueue.then(async () => {
-            await sleep(reserveMusicBrainzSlot() - Date.now());
-            log("debug", `MusicBrainz query: ${query}`);
+            await sleep(readyAt - Date.now());
+            log("debug", `MusicBrainz request: ${decodeURIComponent(path)}`);
 
             try {
-                const headers = { "Accept": "application/json", "User-Agent": `YouTubeLastfmScrobbler/${GM_info.script.version} (${GM_info.script.namespace})` };
-                const response = await httpRequest("GET", `${URLS.musicbrainz}?fmt=json&limit=25&query=${encodeURIComponent(query)}`, null, headers);
+                const response = await httpRequest("GET", url, null, headers);
                 if (response.status === 503 || response.status === 429) {
-                    const retryAfter = Number(response.responseHeaders?.match(PATTERNS.retryAfter)?.[1]) || 0;
+                    const retryAfter = Number(response.responseHeaders?.match(PATTERNS.retryAfter)?.[1]);
                     throw Object.assign(new Error(`MusicBrainz returned ${response.status}`), { retryAfter });
                 }
 
-                const recordings = response.status === 200 ? JSON.parse(response.responseText).recordings || [] : [];
-                if (response.status !== 200) log("debug", `MusicBrainz returned ${response.status} for query: ${query}`);
+                if (response.status !== 200) {
+                    log("debug", `MusicBrainz returned ${response.status} for request: ${decodeURIComponent(path)}`);
+                    return {};
+                }
 
-                musicbrainzFailures = 0;
-                queryCache.set(query, recordings);
-                return recordings;
+                return JSON.parse(response.responseText);
             } catch (error) {
-                musicbrainzFailures++;
-                const backoff = error.retryAfter || Math.min(LIMITS.retrySeconds * 2 ** (musicbrainzFailures - 1), LIMITS.musicbrainzMaxBackoff);
-                pauseMusicBrainz(backoff);
+                const backoff = error.retryAfter || LIMITS.musicbrainzRetrySeconds * 2 ** (attempt - 1);
+                const pausedUntil = Math.max(GM_getValue("musicbrainzReadyAt", 0), Date.now() + backoff * 1000);
+                GM_setValue("musicbrainzReadyAt", pausedUntil);
 
+                if (attempt >= LIMITS.musicbrainzAttempts) throw error;
                 log("debug", `MusicBrainz request failed (${error.message}), retrying in ${backoff} seconds.`);
-                throw error;
             }
-        });
+        }
+    }
 
-        musicbrainzQueue = request.catch(() => {});
+    function requestMusicBrainz(path) {
+        if (queryCache.has(path)) return queryCache.get(path);
+
+        const request = musicbrainzQueue.then(() => fetchMusicBrainz(path));
+        musicbrainzQueue = request.catch(() => queryCache.delete(path));
+        queryCache.set(path, request);
+
         return request;
+    }
+
+    async function searchMusicBrainz(query) {
+        const data = await requestMusicBrainz(`recording?limit=25&query=${encodeURIComponent(query)}`);
+        return data.recordings || [];
     }
 
     async function searchTrack(title, author, description, duration, strict, allowFallback) {
@@ -411,7 +416,7 @@
 
         const phrase = (text) => `"${text.replace(PATTERNS.features, "").replace(/["\\]/g, "\\$&")}"`;
         const terms = (text) => {
-            const words = text.replace(PATTERNS.features, "").toLowerCase().replace(/\brmx\b/g, "remix").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+            const words = normalize(text);
             return words ? `(${words.split(" ").join(" AND ")})` : phrase(text);
         };
         const queries = [...new Set([
@@ -436,26 +441,20 @@
         const hasVariants = (name) => variantTexts.every(variant => ` ${name} `.includes(` ${variant} `));
 
         let best = null;
-        for (const query of queries) {
-            if (best?.artistScore === 2 && best.complete) break;
-
-            let recordings;
-            try {
-                recordings = await searchMusicBrainz(query);
-            } catch (error) {
-                if (best) break;
-                throw error;
-            }
-
+        const artistMatched = () => best?.artistScore === 2;
+        const done = () => artistMatched() && best.complete;
+        const creditScore = (credit) => {
+            const artist = ` ${normalize(credit.name)} `;
+            if (titleText.includes(artist) || channelText.includes(artist)) return 2;
+            return descriptionText.includes(artist) ? 1 : 0;
+        };
+        const rank = (recordings, knownArtist) => {
             for (const recording of recordings) {
                 const credits = (recording["artist-credit"] || []).filter(credit => normalize(credit.name));
                 const name = normalize(recording.title);
                 if (!name || credits.length === 0 || !titleText.includes(` ${name} `)) continue;
 
-                const artistScore = Math.max(...credits.map(credit => {
-                    const artist = ` ${normalize(credit.name)} `;
-                    return titleText.includes(artist) || channelText.includes(artist) ? 2 : descriptionText.includes(artist) ? 1 : 0;
-                }));
+                const artistScore = knownArtist ? 2 : Math.max(...credits.map(creditScore));
                 if (artistScore === 0 && titleText.trim() !== name && !trackTexts.has(name)) continue;
 
                 const complete = hasVariants(name);
@@ -467,6 +466,50 @@
 
                 const artist = credits.map(credit => credit.name + (credit.joinphrase || "")).join("").replace(PATTERNS.features, "").trim();
                 best = { score, artistScore, complete, durationMatch, searchScore: recording.score, artist, track: recording.title };
+            }
+        };
+
+        for (const query of queries) {
+            if (done()) break;
+
+            try {
+                rank(await searchMusicBrainz(query), false);
+            } catch (error) {
+                if (best) break;
+                throw error;
+            }
+        }
+
+        const artistName = normalize(guess.artist);
+        if (!artistMatched() && artistName) {
+            const isArtist = (artist) => {
+                const names = [artist.name, ...(artist.aliases || []).map(alias => alias.name)];
+                return names.some(name => normalize(name) === artistName);
+            };
+
+            try {
+                const artistQuery = `artist:${phrase(guess.artist)} OR alias:${phrase(guess.artist)}`;
+                const found = await requestMusicBrainz(`artist?limit=10&query=${encodeURIComponent(artistQuery)}`);
+                const artists = (found.artists || []).filter(isArtist).slice(0, 2);
+
+                for (const artist of artists) {
+                    if (artistMatched()) break;
+
+                    const trackQuery = `recording:${terms(guess.track)} AND arid:${artist.id}`;
+                    rank(await searchMusicBrainz(trackQuery), true);
+
+                    for (let offset = 0; offset < LIMITS.musicbrainzBrowsePages * 100; offset += 100) {
+                        if (artistMatched()) break;
+
+                        log("debug", `Browsing recordings of ${artist.name} (${artist.id}) from ${offset}.`);
+                        const page = await requestMusicBrainz(`recording?artist=${artist.id}&inc=artist-credits&limit=100&offset=${offset}`);
+                        rank(page.recordings || [], true);
+
+                        if (offset + 100 >= (page["recording-count"] || 0)) break;
+                    }
+                }
+            } catch (error) {
+                if (!best) throw error;
             }
         }
 
@@ -507,13 +550,13 @@
         const response = await getPlayerResponse(videoId);
         const details = response?.videoDetails;
         if (!details) return undefined;
-        if (details.isLive) return null;
+        if (details.isLive) return { skipped: "Live streams are not scrobbled." };
 
         const duration = Number(details.lengthSeconds);
         const description = details.shortDescription || "";
         const category = response.microformat?.playerMicroformatRenderer?.category || null;
-        if (getConfig("musicCategoryOnly") && category !== "Music") return { skipped: `is in category ${category || "unknown"}, not Music` };
-        if (PATTERNS.albumStream.test(details.title) || (PATTERNS.albumWord.test(details.title) && duration >= LIMITS.albumSeconds)) return { skipped: "is a full album or EP stream" };
+        if (getConfig("musicCategoryOnly") && category !== "Music") return { skipped: `The video is in the ${category || "unknown"} category, not Music.` };
+        if (PATTERNS.albumStream.test(details.title) || (PATTERNS.albumWord.test(details.title) && duration >= LIMITS.albumSeconds)) return { skipped: "The video looks like a full album or EP stream." };
 
         const pageReady = document.querySelector("ytd-watch-flexy")?.getAttribute("video-id") === videoId;
         const attributes = pageReady ? document.querySelectorAll("ytd-watch-metadata ytd-video-description-music-section-renderer yt-video-attribute-view-model") : [];
@@ -537,7 +580,7 @@
             if (result) break;
         }
         if (!result && category === "Music") result = await searchTrack(titles[0], details.author, description, duration, strict, true);
-        if (!result && category !== "Music") log("debug", `Video ${videoId} has no MusicBrainz match and is in category ${category || "unknown"}, not Music.`);
+        if (!result && category !== "Music") log("debug", `No MusicBrainz match for video ${videoId}, and it is in the ${category || "unknown"} category, not Music.`);
 
         return result ? { ...result, duration, category } : null;
     }
@@ -665,7 +708,7 @@
     function resetVideo() {
         if (!currentVideo) return;
 
-        log("debug", `Left video ${currentVideo.videoId}.`);
+        log("debug", `Stopped watching video ${currentVideo.videoId}.`);
         currentVideo = null;
     }
 
@@ -686,7 +729,8 @@
 
     function skipVideo(target, reason) {
         target.state = "done";
-        log("info", `Video ${target.videoId} ${reason}, skipping.`);
+        target.skipReason = reason;
+        log("info", `Not scrobbling video ${target.videoId}. ${reason}`);
     }
 
     async function resolveVideo(target) {
@@ -710,10 +754,10 @@
             return;
         }
 
-        if (!metadata) return skipVideo(target, "is not music or is live");
+        if (!metadata) return skipVideo(target, "No matching song was found.");
         if (metadata.skipped) return skipVideo(target, metadata.skipped);
-        if (getConfig("musicCategoryOnly") && metadata.category && metadata.category !== "Music") return skipVideo(target, `is in category ${metadata.category}, not Music`);
-        if (metadata.duration < LIMITS.minTrackSeconds) return skipVideo(target, `is shorter than ${LIMITS.minTrackSeconds} seconds`);
+        if (getConfig("musicCategoryOnly") && metadata.category && metadata.category !== "Music") return skipVideo(target, `The video is in the ${metadata.category} category, not Music.`);
+        if (metadata.duration < LIMITS.minTrackSeconds) return skipVideo(target, `The video is shorter than ${LIMITS.minTrackSeconds} seconds.`);
 
         target.metadata = metadata;
         target.state = "ready";
@@ -742,7 +786,7 @@
             item.track.toLowerCase() === track.toLowerCase() &&
             Math.abs(item.timestamp - entry.timestamp) < duration * 0.9
         );
-        if (isDuplicate) return log("info", `Skipped duplicate: ${artist} - ${track}`);
+        if (isDuplicate) return skipVideo(target, `${artist} - ${track} was already scrobbled recently.`);
 
         GM_setValue("history", [...history, entry].slice(-LIMITS.historySize));
         GM_setValue("pending", [...getPending(), entry]);
@@ -795,7 +839,7 @@
 
         if (currentVideo.state === "waiting" && now >= currentVideo.retryAt) {
             resolveVideo(currentVideo).catch(error => {
-                log("error", `Song lookup crashed: ${error.stack || error.message}`);
+                log("error", `Song lookup stopped unexpectedly: ${error.stack || error.message}`);
                 if (currentVideo) Object.assign(currentVideo, { state: "waiting", retryAt: Date.now() + LIMITS.retrySeconds * 1000 });
             });
         }
@@ -804,6 +848,58 @@
 
     function onVideoEvent(event) {
         if (event.target.tagName === "VIDEO") updateVideo();
+    }
+
+    // indicator //
+    function updateIndicator() {
+        const title = document.querySelector("ytd-watch-metadata #title h1");
+        const visible = getConfig("showIndicator") && title && currentVideo?.videoId === getPageId();
+
+		let dot = document.getElementById("lastfm-scrobbler-status");
+        if (!visible) return dot?.remove();
+
+        if (!dot) {
+            dot = document.createElement("span");
+            dot.id = "lastfm-scrobbler-status";
+            dot.setAttribute("role", "img");
+            dot.style.cssText = `
+                display: inline-block;
+                width: 0.45em;
+                height: 0.45em;
+                flex-shrink: 0;
+                align-self: center;
+                margin-left: 0.4em;
+                border: 0.1em solid;
+                border-radius: 50%;
+                box-sizing: border-box;
+                vertical-align: 0.12em;
+            `;
+        }
+
+        const text = title.querySelector("yt-formatted-string");
+        if (text && dot.previousSibling !== text) text.after(dot);
+        if (!text && dot.parentElement !== title) title.append(dot);
+
+        const { metadata, skipReason, state, played, startedAt } = currentVideo;
+        const song = metadata && `${metadata.artist} - ${metadata.track}`;
+        const grey = "var(--yt-spec-text-secondary, #606060)";
+
+        let status = { color: grey, filled: true, label: "Looking up the song." };
+        if (skipReason) {
+            status = { color: grey, filled: false, label: `Not scrobbling. ${skipReason}` };
+        } else if (state === "done" && getPending().some(entry => entry.timestamp === startedAt)) {
+            status = { color: "#d93025", filled: true, label: `Could not scrobble ${song}, retrying.` };
+        } else if (state === "done") {
+            status = { color: "#1e8e3e", filled: true, label: `Scrobbled ${song}.` };
+        } else if (state === "ready") {
+            const remaining = Math.max(0, Math.ceil(getScrobbleThreshold(metadata.duration) - played));
+            status = { color: "#f29900", filled: true, label: `${song} will be scrobbled after ${remaining} more seconds of playback.` };
+        }
+
+        dot.style.borderColor = status.color;
+        dot.style.background = status.filled ? status.color : "transparent";
+        dot.setAttribute("aria-label", status.label);
+        dot.title = status.label;
     }
 
     // menu handler //
@@ -839,7 +935,7 @@
             if (input === "") return GM_setValue(key, option.default);
 
             const value = Number(input);
-            if (!Number.isFinite(value) || value <= 0 || value > 100) return log("error", `"${input}" is not a valid number.`);
+            if (!Number.isFinite(value) || value <= 0 || value > 100) return log("error", `"${input}" is not a valid number. Enter a value from 1 to 100.`);
 
             GM_setValue(key, value);
         });
@@ -855,6 +951,7 @@
 
     setInterval(checkUrl, 250);
     setInterval(updateVideo, 1000);
+    setInterval(updateIndicator, 3000);
     setInterval(sendScrobbles, LIMITS.retrySeconds * 1000);
     checkLogin().then(sendScrobbles).catch(error => logFailure("Last.fm login check", error));
 })();
