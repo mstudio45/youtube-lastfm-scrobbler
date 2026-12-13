@@ -72,7 +72,7 @@
         albumWord: /\b(ep|lp|album|mixtape)\b/i,
 
         separators: [/\s+[\p{Pd}~]+\s+/u, /\s*[\u2012-\u2015~]+\s*/u, /\s+-+|-+\s+/, /-/],
-        quoted: /^(.+?)\s+["\p{Pi}](.+?)["\p{Pf}]/u,
+        quoted: /^(.+?)(?:\s+["\p{Pi}]|\s*[\u300c\u300e])(.+?)["\p{Pf}\u300d\u300f]/u,
 
         byArtist: /^(.+)\s+by\s+(.+)$/i,
         byPrefix: /^by\s+/i,
@@ -290,7 +290,8 @@
             .toLowerCase()
             .replace(/\brmx\b/g, "remix")
             .normalize("NFKD")
-            .replace(/\p{M}/gu, "")
+            .replace(/(?![\u3099\u309a])\p{M}/gu, "")
+            .normalize("NFC")
             .replace(/['\u2019]/g, "")
             .replace(/[^\p{L}\p{N}]+/gu, " ")
             .trim();
