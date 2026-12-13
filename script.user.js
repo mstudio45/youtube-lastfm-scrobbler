@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Last.fm Scrobbler
 // @namespace    https://github.com/mstudio45
-// @version      1.0.2
+// @version      1.0.3
 // @description  Scrobble YouTube videos with the right metadata without needing a Last.fm API key.
 // @author       mstudio45
 // @match        https://www.youtube.com/*
@@ -552,11 +552,13 @@
         if (!details) return undefined;
         if (details.isLive) return { skipped: "Live streams are not scrobbled." };
 
+        const title = details.title.normalize("NFKC");
+        const author = details.author.normalize("NFKC");
+        const description = (details.shortDescription || "").normalize("NFKC");
         const duration = Number(details.lengthSeconds);
-        const description = details.shortDescription || "";
         const category = response.microformat?.playerMicroformatRenderer?.category || null;
         if (getConfig("musicCategoryOnly") && category !== "Music") return { skipped: `The video is in the ${category || "unknown"} category, not Music.` };
-        if (PATTERNS.albumStream.test(details.title) || (PATTERNS.albumWord.test(details.title) && duration >= LIMITS.albumSeconds)) return { skipped: "The video looks like a full album or EP stream." };
+        if (PATTERNS.albumStream.test(title) || (PATTERNS.albumWord.test(title) && duration >= LIMITS.albumSeconds)) return { skipped: "The video looks like a full album or EP stream." };
 
         const pageReady = document.querySelector("ytd-watch-flexy")?.getAttribute("video-id") === videoId;
         const attributes = pageReady ? document.querySelectorAll("ytd-watch-metadata ytd-video-description-music-section-renderer yt-video-attribute-view-model") : [];
@@ -568,18 +570,18 @@
 
         const provided = description.match(PATTERNS.providedTo)?.[1].split(" \u00b7 ") || [];
         if (provided.length >= 2) return { artist: provided[1].trim(), track: provided[0].trim(), duration, category };
-        if (PATTERNS.topic.test(details.author)) return { artist: cleanArtist(details.author), track: details.title, duration, category };
+        if (PATTERNS.topic.test(author)) return { artist: cleanArtist(author), track: title, duration, category };
 
         const strict = getConfig("onlyMusic") && category !== "Music";
-        const titles = splitTranslation(details.title);
+        const titles = splitTranslation(title);
         if (titles.length > 1) log("debug", `Video ${videoId} has a translated title, searching "${titles.join("\" and \"")}".`);
 
         let result = null;
-        for (const title of titles) {
-            result = await searchTrack(title, details.author, description, duration, strict, false);
+        for (const part of titles) {
+            result = await searchTrack(part, author, description, duration, strict, false);
             if (result) break;
         }
-        if (!result && category === "Music") result = await searchTrack(titles[0], details.author, description, duration, strict, true);
+        if (!result && category === "Music") result = await searchTrack(titles[0], author, description, duration, strict, true);
         if (!result && category !== "Music") log("debug", `No MusicBrainz match for video ${videoId}, and it is in the ${category || "unknown"} category, not Music.`);
 
         return result ? { ...result, duration, category } : null;
